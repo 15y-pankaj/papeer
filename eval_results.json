@@ -1,0 +1,39 @@
+[
+  {
+    "input": "How do Moltbot's native 9+ channels and device-agnostic access improve everyday AI usability? as per the report in knowledge base",
+    "actual_output": "Based on the provided context, Moltbot's native integration with multiple messaging channels and its device-agnostic access improve everyday AI usability in the following ways:\n\n* **Use of Familiar Interfaces:** Users can interact with their AI assistant directly through messaging platforms they already employ daily (such as WhatsApp, Telegram, Discord, Slack, Signal, iMessage, Microsoft Teams, Matrix, WebChat, and mobile apps), avoiding the need for proprietary, single-channel interfaces like standard browser-based chatbots.\n* **Flexibility from Any Device, Anywhere:** The multi-channel approach allows users to access and interact with their AI assistant from any device, anywhere, enabling practical on-the-go workflows (such as one user who reported \"building an entire website from phone via Telegram\"). \n* **Streamlined Multi-App Experience:** By integrating directly with popular communication apps, users gain the benefit of utilizing multiple applications without needing to switch between them just to manage their tasks.",
+    "success": false,
+    "metrics": [
+      {
+        "name": "Contextual Precision",
+        "score": 0.3203935750882421,
+        "passed": false,
+        "reason": "The score is 0.32 because while the first node in the retrieval contexts successfully identifies that 'Moltbot integrates natively with messaging platforms users already employ daily', many irrelevant nodes are incorrectly ranked higher than relevant information. For instance, the second node should be ranked lower because 'This section discusses email sending and ethical implications, not channel integration or usability.' Similarly, the third node should be ranked lower because 'This is a general report overview about naming history and viral growth, lacking specific usability or channel details.' The score is at its current level because several relevant nodes detailing the supported channels and multi-channel integration are successfully retrieved, but they are diluted by a high volume of misplaced irrelevant nodes."
+      },
+      {
+        "name": "Contextual Recall",
+        "score": 1.0,
+        "passed": true,
+        "reason": "The score is 1.00 because all sentences in the expected output are fully supported by the 1st node in the retrieval context, ensuring seamless integration and perfect information coverage."
+      },
+      {
+        "name": "Contextual Relevancy",
+        "score": 0.18274111675126903,
+        "passed": false,
+        "reason": "The score is 0.18 because while the retrieval context contains relevant statements like 'Moltbot integrates natively with messaging platforms users already employ daily across 9+ supported channels including WhatsApp, Telegram, Discord, Slack, Signal, iMessage, Microsoft Teams, Matrix, WebChat, and native apps' and 'This multi-channel approach and device-agnostic access enables users to interact with their AI assistant from any device, anywhere', it is heavily diluted by a vast amount of irrelevant information concerning naming history, security concerns, system requirements, and unrelated use cases such as 'Health Tracking: Integration with WHOOP fitness trackers'."
+      },
+      {
+        "name": "Answer Relevancy",
+        "score": 1.0,
+        "passed": true,
+        "reason": "The score is 1.00 because the actual output precisely addresses the input regarding Moltbot's features without including any irrelevant statements."
+      },
+      {
+        "name": "Faithfulness",
+        "score": 1.0,
+        "passed": true,
+        "reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!"
+      }
+    ]
+  }
+]

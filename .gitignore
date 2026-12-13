@@ -5,15 +5,32 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Virtual environments
-.venv
-.env
+.venv/
 
-# Local runtime data
-*.db
-*.db-shm
-*.db-wal
-*.sqlite3*
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local runtime databases, session data, and caches
+*.db*
+*.sqlite*
 sessions.json
 embedding_cache/
+uploads/
+
+# Logs and editor-local files
+*.log
+.idea/
