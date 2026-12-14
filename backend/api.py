@@ -3,6 +3,7 @@ import logging
 import os
 import sqlite3
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -163,7 +164,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "Accept"],
 )
 
@@ -277,6 +278,7 @@ def _name_session(session_id: str, query: str) -> None:
     session = session_store.get(session_id)
     if session is None or session["is_named"]:
         return
+    started = time.perf_counter()
     try:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
@@ -297,6 +299,11 @@ def _name_session(session_id: str, query: str) -> None:
     except Exception:
         logger.exception("Could not generate a title for session %s", session_id)
         session_store.set_name(session_id, query[:60] or "New Session")
+    finally:
+        logger.info(
+            "chat_stage_duration stage=session_title_generation duration_ms=%.2f",
+            (time.perf_counter() - started) * 1000,
+        )
 
 
 @app.get("/api/health")
@@ -307,10 +314,15 @@ def health() -> dict[str, str]:
 
 @app.get("/api/ready")
 def readiness() -> dict[str, str]:
-    """Check required configuration and Qdrant connectivity."""
+    """Check required configuration and Pinecone connectivity."""
     missing = [
         key
-        for key in ("GOOGLE_API_KEY", "QDRANT_URL", "QDRANT_API_KEY", "TAVILY_API_KEY")
+        for key in (
+            "GOOGLE_API_KEY",
+            "PINECONE_API_KEY",
+            "PINECONE_INDEX_NAME",
+            "TAVILY_API_KEY",
+        )
         if not os.getenv(key)
     ]
     if missing:
@@ -319,12 +331,12 @@ def readiness() -> dict[str, str]:
             detail=f"Service configuration is incomplete: {', '.join(missing)}",
         )
     try:
-        from backend.vector_store import qdrant_client
+        from backend.vector_store import pinecone, pinecone_index_name
 
-        qdrant_client.get_collections()
+        pinecone.describe_index(pinecone_index_name)
     except Exception as exc:
-        logger.exception("Qdrant readiness check failed")
-        raise HTTPException(status_code=503, detail="Qdrant is unavailable.") from exc
+        logger.exception("Pinecone readiness check failed")
+        raise HTTPException(status_code=503, detail="Pinecone is unavailable.") from exc
     return {"status": "ready"}
 
 
@@ -369,16 +381,21 @@ def _chat_events(session_id: str, query: str):
     }
     response_text = ""
     try:
+        yield _sse("status", {"message": "Preparing your session..."})
+        _name_session(session_id, query)
         graph = get_graph()
-        for chunk, metadata in graph.stream(
-            input_state, config, stream_mode="messages"
-        ):
-            if metadata.get("langgraph_node") != "generate_answer":
+        for event in graph.stream(input_state, config, stream_mode="custom"):
+            if not isinstance(event, dict):
                 continue
-            text = _content_text(getattr(chunk, "content", None))
-            if text:
-                response_text += text
-                yield _sse("token", {"text": text})
+            if event.get("type") == "status":
+                message = event.get("message")
+                if isinstance(message, str) and message:
+                    yield _sse("status", {"message": message})
+            elif event.get("type") == "token":
+                text = event.get("text")
+                if isinstance(text, str) and text:
+                    response_text += text
+                    yield _sse("token", {"text": text})
 
         final_values = graph.get_state(config).values
         answer = _content_text(final_values.get("answer")) or response_text
@@ -402,7 +419,6 @@ def chat(session_id: str, request: ChatRequest) -> StreamingResponse:
     query = request.query.strip()
     if not query:
         raise HTTPException(status_code=422, detail="Query cannot be blank.")
-    _name_session(session_id, query)
     return StreamingResponse(
         _chat_events(session_id, query),
         media_type="text/event-stream",
@@ -542,3 +558,16 @@ def list_documents(session_id: str) -> dict[str, list[str]]:
     except Exception as exc:
         logger.exception("Could not list documents for session %s", session_id)
         raise HTTPException(status_code=503, detail="Could not load document list.") from exc
+
+
+@app.delete("/api/sessions/{session_id}/documents")
+def delete_documents(session_id: str) -> dict[str, str]:
+    _require_session(session_id)
+    from backend.vector_store import delete_papers
+
+    try:
+        delete_papers(session_id)
+        return {"status": "deleted"}
+    except Exception as exc:
+        logger.exception("Could not delete documents for session %s", session_id)
+        raise HTTPException(status_code=503, detail="Could not delete document list.") from exc

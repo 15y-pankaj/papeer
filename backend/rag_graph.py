@@ -1,7 +1,10 @@
+import logging
 import os
 import sqlite3
+import time
 import warnings
-from typing import Annotated
+from functools import wraps
+from typing import Annotated, Any, Callable
 
 warnings.filterwarnings("ignore", message="The default value of `allowed_objects`")
 
@@ -9,8 +12,10 @@ from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import InjectedToolCallId, tool
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.config import get_stream_writer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, MessagesState, StateGraph
 from langgraph.prebuilt import InjectedState, ToolNode, tools_condition
@@ -23,7 +28,49 @@ from backend.vector_store import search as vs_search
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
 llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
+
+
+def _emit_progress(message: str) -> None:
+    get_stream_writer()({"type": "status", "message": message})
+
+
+def _emit_token(text: str) -> None:
+    get_stream_writer()({"type": "token", "text": text})
+
+
+def _timed_call(
+    stage: str, operation: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    started = time.perf_counter()
+    try:
+        return operation(*args, **kwargs)
+    finally:
+        logger.info(
+            "rag_stage_duration stage=%s duration_ms=%.2f",
+            stage,
+            (time.perf_counter() - started) * 1000,
+        )
+
+
+def _timed_node(
+    stage: str, message: str, node: Callable[..., Any]
+) -> Callable[..., Any]:
+    @wraps(node)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        _emit_progress(message)
+        started = time.perf_counter()
+        try:
+            return node(*args, **kwargs)
+        finally:
+            logger.info(
+                "rag_node_duration stage=%s duration_ms=%.2f",
+                stage,
+                (time.perf_counter() - started) * 1000,
+            )
+
+    return wrapped
 
 
 # ── State ─────────────────────────────────────────────────────────────────────
@@ -100,7 +147,10 @@ def retrieve_from_vectorstore(
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the uploaded research paper vector store for relevant passages."""
-    docs = vs_search(query=query, session_id=session_id, k=k)
+    _emit_progress("Searching your papers...")
+    docs = _timed_call(
+        "pinecone_search", vs_search, query=query, session_id=session_id, k=k
+    )
     if not docs:
         return [ToolMessage(content="No relevant documents found in the vector store.", tool_call_id=tool_call_id)]
     summary = f"Retrieved {len(docs)} chunk(s) from the vector store."
@@ -119,7 +169,10 @@ def web_search(
 ) -> list:
     """Search the web for current or supplementary information using Tavily."""
     client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
-    results = client.search(optimized_query, max_results=max_results)
+    _emit_progress("Searching the web...")
+    results = _timed_call(
+        "tavily_search", client.search, optimized_query, max_results=max_results
+    )
     if not results.get("results"):
         return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id)]
     web_docs = [
@@ -194,7 +247,7 @@ def agent_node(state: RAGState) -> dict:
     # llm --> no tools are bounded --> tool call
     lm = llm if current_attempts >= MAX_RETRIEVAL_ATTEMPTS else retrieval_llm
     messages = [{"role": "system", "content": RETRIEVE_SYSTEM}] + state["messages"]
-    response = lm.invoke(messages)
+    response = _timed_call("retrieval_agent_model", lm.invoke, messages)
     updates: dict = {"messages": [response]}
     if getattr(response, "tool_calls", None):
         updates["retrieval_attempts"] = current_attempts + 1
@@ -211,21 +264,61 @@ def relevancy_check_node(state: RAGState) -> dict:
         f"Question: {query}\n\nRetrieved chunks:\n{doc_snippets}\n\n"
         "Are these chunks relevant to answering the question?"
     )
-    decision: RelevancyDecision = relevancy_llm.invoke([
-        {"role": "system", "content": RELEVANCY_CHECK_SYSTEM},
-        {"role": "user", "content": prompt},
-    ])
+    decision: RelevancyDecision = _timed_call(
+        "relevancy_model",
+        relevancy_llm.invoke,
+        [
+            {"role": "system", "content": RELEVANCY_CHECK_SYSTEM},
+            {"role": "user", "content": prompt},
+        ],
+    )
     return {"is_relevant": decision.is_relevant}
+
+
+def _content_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "".join(parts)
+
+
+def _stream_answer(prompt: str) -> str:
+    writer = get_stream_writer()
+    answer_parts = []
+    for chunk in llm.stream([{"role": "user", "content": prompt}]):
+        text = _content_text(getattr(chunk, "content", None))
+        if text:
+            answer_parts.append(text)
+            writer({"type": "token", "text": text})
+    answer = "".join(answer_parts).strip()
+    if not answer:
+        raise ValueError("The answer model returned no text.")
+    return answer
 
 
 def query_rewrite_node(state: RAGState) -> dict:
     original_query = state["query"]
     rewrite_count = state.get("rewrite_count", 0)
-    response = llm.invoke([
-        {"role": "system", "content": QUERY_REWRITE_SYSTEM},
-        {"role": "user", "content": f"Original query: {original_query}\n\nWrite an improved search query."},
-    ])
-    rewritten = response.content.strip()
+    response = _timed_call(
+        "query_rewrite_model",
+        llm.invoke,
+        [
+            {"role": "system", "content": QUERY_REWRITE_SYSTEM},
+            {"role": "user", "content": f"Original query: {original_query}\n\nWrite an improved search query."},
+        ],
+    )
+    rewritten = _content_text(response.content).strip()
+    if not rewritten:
+        raise ValueError("The query rewrite model returned no text.")
     return {
         "messages": [HumanMessage(content=rewritten)],
         "query": rewritten,
@@ -257,13 +350,17 @@ def verify_claim_node(state: RAGState) -> dict:
     tavily_client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
 
     # General web search for recent work superseding the claim
-    general_results = tavily_client.search(
+    general_results = _timed_call(
+        "tavily_claim_search",
+        tavily_client.search,
         f"recent research superseding: {claim[:200]}",
         max_results=5,
     ).get("results", [])
 
     # arXiv-targeted search via web to get paper titles and links
-    arxiv_results = tavily_client.search(
+    arxiv_results = _timed_call(
+        "tavily_arxiv_search",
+        tavily_client.search,
         f"site:arxiv.org {claim[:200]}",
         max_results=5,
     ).get("results", [])
@@ -292,9 +389,11 @@ def verify_claim_node(state: RAGState) -> dict:
         f"Claim to verify:\n{claim}\n\n"
         f"Search Results:\n{context}"
     )
-    result: ClaimVerificationResult = verification_llm.invoke([
-        {"role": "user", "content": prompt}
-    ])
+    result: ClaimVerificationResult = _timed_call(
+        "claim_verification_model",
+        verification_llm.invoke,
+        [{"role": "user", "content": prompt}],
+    )
 
     papers_dicts = [p.model_dump() for p in result.superseding_papers[:3]]
     return {
@@ -307,6 +406,7 @@ def verify_claim_node(state: RAGState) -> dict:
 def generate_answer_node(state: RAGState) -> dict:
     route = state.get("route")
     query = state["query"]
+    streamed = False
 
     if route == "retrieve":
         if state.get("is_relevant") is False and state.get("rewrite_count", 0) >= 1:
@@ -322,7 +422,8 @@ def generate_answer_node(state: RAGState) -> dict:
             else:
                 context = "\n\n---\n\n".join(doc.page_content for doc in docs)
                 prompt = f"Answer the question using this context:\n\n{context}\n\nQuestion: {query}"
-                answer = llm.invoke([{"role": "user", "content": prompt}]).content
+                answer = _stream_answer(prompt)
+                streamed = True
 
     elif route == "verify_claim":
         verdict = state.get("claim_verdict", "")
@@ -352,9 +453,15 @@ def generate_answer_node(state: RAGState) -> dict:
 
     else:  # direct_answer
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
-        answer = llm.invoke([{"role": "user", "content": prompt}]).content
+        answer = _stream_answer(prompt)
+        streamed = True
 
-    return {"answer": answer, "messages": [AIMessage(content=answer)]}
+    answer_text = _content_text(answer).strip()
+    if not answer_text:
+        raise ValueError("The answer model returned no text.")
+    if not streamed:
+        _emit_token(answer_text)
+    return {"answer": answer_text, "messages": [AIMessage(content=answer_text)]}
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
@@ -387,18 +494,55 @@ def after_relevancy_routing(state: RAGState) -> str:
     return "generate_answer"
 
 
+def retrieval_node(state: RAGState, config: RunnableConfig) -> dict[str, Any]:
+    return base_tool_node.invoke(state, config)
+
+
 def build_graph(db_path: str = "checkpoints.db"):
     conn = sqlite3.connect(db_path, check_same_thread=False)
     checkpointer = SqliteSaver(conn)
 
     graph = StateGraph(RAGState)
-    graph.add_node("router", router_node)
-    graph.add_node("agent_node", agent_node)
-    graph.add_node("retrieval", base_tool_node)
-    graph.add_node("relevancy_check", relevancy_check_node)
-    graph.add_node("query_rewrite", query_rewrite_node)
-    graph.add_node("verify_claim", verify_claim_node)
-    graph.add_node("generate_answer", generate_answer_node)
+    graph.add_node(
+        "router",
+        _timed_node("router", "Routing your question...", router_node),
+    )
+    graph.add_node(
+        "agent_node",
+        _timed_node("agent_node", "Choosing a source...", agent_node),
+    )
+    graph.add_node(
+        "retrieval",
+        _timed_node("retrieval", "Retrieving context...", retrieval_node),
+    )
+    graph.add_node(
+        "relevancy_check",
+        _timed_node(
+            "relevancy_check",
+            "Checking retrieved context...",
+            relevancy_check_node,
+        ),
+    )
+    graph.add_node(
+        "query_rewrite",
+        _timed_node(
+            "query_rewrite",
+            "Trying a revised search...",
+            query_rewrite_node,
+        ),
+    )
+    graph.add_node(
+        "verify_claim",
+        _timed_node(
+            "verify_claim",
+            "Checking recent research...",
+            verify_claim_node,
+        ),
+    )
+    graph.add_node(
+        "generate_answer",
+        _timed_node("generate_answer", "Writing your answer...", generate_answer_node),
+    )
 
     graph.set_entry_point("router")
 

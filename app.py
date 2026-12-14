@@ -9,6 +9,8 @@ load_dotenv()
 
 st.set_page_config(page_title="Papeer", page_icon="📚", layout="centered")
 
+_PROGRESS_MARKERS = {"complete": "✓", "running": "⏳", "error": "✗"}
+
 
 @st.cache_resource
 def get_api_client() -> PapeerAPIClient:
@@ -264,6 +266,15 @@ st.divider()
 for msg in st.session_state.chats.get(active_sid, []):
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if msg["role"] == "user" and msg.get("progress"):
+            with st.expander("Workflow activity", expanded=False):
+                for step in msg["progress"]:
+                    if isinstance(step, dict):
+                        marker = _PROGRESS_MARKERS.get(step.get("state"), "•")
+                        label = step.get("message", "")
+                    else:
+                        marker, label = "•", step
+                    st.markdown(f"- {marker} {label}")
         if msg["role"] == "assistant":
             with st.expander(f"📊 Graph state · turn {msg['turn']}", expanded=False):
                 st.json(msg["graph_state"])
@@ -308,11 +319,15 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
         if active_sid not in st.session_state.turns:
             st.session_state.turns[active_sid] = 0
 
-        with st.chat_message("user"):
-            st.markdown(prompt)
-        st.session_state.chats[active_sid].append({"role": "user", "content": prompt})
         st.session_state.turns[active_sid] += 1
         current_turn = st.session_state.turns[active_sid]
+
+        user_message = {"role": "user", "content": prompt, "progress": []}
+        with st.chat_message("user"):
+            st.markdown(prompt)
+            activity = st.status("Preparing your session...", expanded=True)
+            progress_display = activity.empty()
+        st.session_state.chats[active_sid].append(user_message)
 
         with st.chat_message("assistant"):
             placeholder = st.empty()
@@ -321,7 +336,20 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
             completed = False
             try:
                 for event in api.chat_stream(active_sid, prompt):
-                    if event["event"] == "token":
+                    if event["event"] == "status":
+                        message = event["data"].get("message", "Working...")
+                        progress = user_message["progress"]
+                        if progress:
+                            progress[-1]["state"] = "complete"
+                        progress.append({"message": message, "state": "running"})
+                        activity.update(label=message, state="running", expanded=True)
+                        progress_display.markdown(
+                            "\n".join(
+                                f"- {_PROGRESS_MARKERS[step['state']]} {step['message']}"
+                                for step in progress
+                            )
+                        )
+                    elif event["event"] == "token":
                         response_text += event["data"].get("text", "")
                         placeholder.markdown(response_text + "▌")
                     elif event["event"] == "done":
@@ -338,7 +366,25 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                 if not completed:
                     raise APIClientError(502, "The API stream ended before completion.")
                 placeholder.markdown(response_text or "No response generated.")
+                for step in user_message["progress"]:
+                    step["state"] = "complete"
+                progress_display.markdown(
+                    "\n".join(
+                        f"- {_PROGRESS_MARKERS[step['state']]} {step['message']}"
+                        for step in user_message["progress"]
+                    )
+                )
+                activity.update(label="Answer ready", state="complete", expanded=True)
             except APIClientError as exc:
+                if user_message["progress"]:
+                    user_message["progress"][-1]["state"] = "error"
+                    progress_display.markdown(
+                        "\n".join(
+                            f"- {_PROGRESS_MARKERS[step['state']]} {step['message']}"
+                            for step in user_message["progress"]
+                        )
+                    )
+                activity.update(label="Request failed", state="error", expanded=True)
                 st.error(f"Chat request failed: {exc.user_message}")
 
             if completed:
