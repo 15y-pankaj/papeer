@@ -10,6 +10,9 @@ load_dotenv()
 
 st.set_page_config(page_title="Papeer", page_icon="📚", layout="wide")
 
+if "dark_mode" not in st.session_state:
+    st.session_state.dark_mode = True
+
 _PROGRESS_MARKERS = {"complete": "✓", "running": "⏳", "error": "✗"}
 _EXAMPLE_QUESTIONS = (
     "What are the main findings of my papers?",
@@ -69,6 +72,68 @@ def switch_session(api: PapeerAPIClient, session_id: str) -> None:
         st.session_state.turns[session_id] = turn_count
 
 
+def _activate_latest_session_after_delete(
+    api: PapeerAPIClient, deleted_session_id: str
+) -> None:
+    st.session_state.sessions_meta.pop(deleted_session_id, None)
+    st.session_state.chats.pop(deleted_session_id, None)
+    st.session_state.turns.pop(deleted_session_id, None)
+    for key in (
+        f"processed_files_{deleted_session_id}",
+        f"uploader_{deleted_session_id}",
+        f"url_area_{deleted_session_id}",
+        f"arxiv_input_{deleted_session_id}",
+    ):
+        st.session_state.pop(key, None)
+    st.session_state.pop("pending_delete_session_id", None)
+
+    remaining = sorted(
+        st.session_state.sessions_meta.values(),
+        key=lambda session: session["created_at"],
+        reverse=True,
+    )
+    if remaining:
+        switch_session(api, remaining[0]["id"])
+    else:
+        st.session_state.pop("active_session_id", None)
+        new_session_id = create_session(api)
+        st.session_state.active_session_id = new_session_id
+
+
+@st.dialog("Delete this chat?")
+def _confirm_session_delete(api: PapeerAPIClient, session_id: str) -> None:
+    session = st.session_state.sessions_meta.get(session_id)
+    if session is None:
+        st.session_state.pop("pending_delete_session_id", None)
+        return
+
+    st.write("Delete this chat and its documents?")
+    st.caption(session["name"])
+    cancel, confirm = st.columns(2)
+    if cancel.button("Cancel", key="cancel_session_delete"):
+        st.session_state.pop("pending_delete_session_id", None)
+        st.rerun()
+    if confirm.button(
+        "Delete chat",
+        key="confirm_session_delete",
+        type="primary",
+    ):
+        try:
+            api.delete_session(session_id)
+        except APIClientError as exc:
+            st.error(f"Could not delete chat: {exc.user_message}")
+            return
+        try:
+            _activate_latest_session_after_delete(api, session_id)
+        except APIClientError as exc:
+            st.error(
+                "The chat was deleted, but a replacement chat could not be opened: "
+                f"{exc.user_message}"
+            )
+            st.stop()
+        st.rerun()
+
+
 api = get_api_client()
 
 # ── Bootstrap ──────────────────────────────────────────────────────────────────
@@ -108,16 +173,156 @@ except APIClientError as exc:
     doc_titles = None
     doc_titles_error = exc.user_message
 
-st.markdown(
-    """
+theme_colors = (
+    {
+        "mode": "dark",
+        "background": "#0B0B0F",
+        "surface": "#15151C",
+        "raised": "#1B1B24",
+        "input": "#111117",
+        "text": "#F5F5F7",
+        "muted": "#A1A1AA",
+        "border": "rgba(148, 163, 184, 0.22)",
+        "accent": "#8B8CF6",
+        "tag": "rgba(139, 140, 246, 0.12)",
+        "submit_disabled_background": "#292932",
+        "submit_disabled_text": "#858596",
+    }
+    if st.session_state.dark_mode
+    else {
+        "mode": "light",
+        "background": "#F8F9FC",
+        "surface": "#FFFFFF",
+        "raised": "#F1F2F7",
+        "input": "#FFFFFF",
+        "text": "#202437",
+        "muted": "#656B7A",
+        "border": "rgba(100, 116, 139, 0.25)",
+        "accent": "#5B5BD6",
+        "tag": "rgba(99, 102, 241, 0.08)",
+        "submit_disabled_background": "#ECECF2",
+        "submit_disabled_text": "#656B7A",
+    }
+)
+
+theme_css = """
     <style>
+    :root {
+        color-scheme: __MODE__;
+        --papeer-background: __BACKGROUND__;
+        --papeer-surface: __SURFACE__;
+        --papeer-raised: __RAISED__;
+        --papeer-input: __INPUT__;
+        --papeer-text: __TEXT__;
+        --papeer-muted: __MUTED__;
+        --papeer-border: __BORDER__;
+        --papeer-accent: __ACCENT__;
+        --papeer-tag: __TAG__;
+        --papeer-submit-disabled-background: __SUBMIT_DISABLED_BACKGROUND__;
+        --papeer-submit-disabled-text: __SUBMIT_DISABLED_TEXT__;
+    }
+    body,
+    [data-testid="stAppViewContainer"],
+    [data-testid="stMain"] {
+        background-color: var(--papeer-background);
+        color: var(--papeer-text);
+    }
+    [data-testid="stSidebar"] {
+        background-color: var(--papeer-surface);
+        color: var(--papeer-text);
+    }
+    [data-testid="stHeader"] {
+        background-color: var(--papeer-background);
+    }
+    [data-testid="stBottom"] {
+        background: linear-gradient(transparent, var(--papeer-background) 35%);
+    }
+    [data-testid="stBottom"] > div {
+        background-color: var(--papeer-background) !important;
+    }
     [data-testid="stMainBlockContainer"] {
         max-width: 1080px;
         padding: 2.25rem 2rem 6rem;
     }
     [data-testid="stChatMessage"] {
+        background-color: var(--papeer-raised);
+        border: 1px solid var(--papeer-border);
+        color: var(--papeer-text);
         border-radius: 1rem;
         padding: 0.85rem 1rem;
+    }
+    [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"],
+    [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] *,
+    [data-testid="stChatMessage"] summary,
+    [data-testid="stChatMessage"] summary * {
+        color: var(--papeer-text) !important;
+    }
+    [data-testid="stTextInput"] input,
+    [data-testid="stTextArea"] textarea,
+    [data-testid="stChatInput"] textarea {
+        background-color: var(--papeer-input);
+        border-color: var(--papeer-border);
+        color: var(--papeer-text);
+    }
+    [data-testid="stChatInput"] > div:first-child {
+        background-color: var(--papeer-surface) !important;
+        border-color: var(--papeer-border);
+    }
+    [data-testid="stTextInput"] input::placeholder,
+    [data-testid="stTextArea"] textarea::placeholder,
+    [data-testid="stChatInput"] textarea::placeholder {
+        color: var(--papeer-muted);
+        opacity: 1;
+    }
+    [data-testid="stChatInputSubmitButton"] {
+        background-color: var(--papeer-accent);
+        color: #FFFFFF;
+    }
+    [data-testid="stChatInputSubmitButton"]:disabled {
+        background-color: var(--papeer-submit-disabled-background);
+        border-color: var(--papeer-border);
+        color: var(--papeer-submit-disabled-text);
+    }
+    [data-testid="stExpander"],
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background-color: var(--papeer-surface);
+        border-color: var(--papeer-border);
+    }
+    [data-testid="stButton"] button[kind="secondary"] {
+        background-color: var(--papeer-surface);
+        border-color: var(--papeer-border);
+        color: var(--papeer-text);
+    }
+    [data-testid="stButton"] button[kind="primary"] {
+        background-color: var(--papeer-accent);
+        border-color: var(--papeer-accent);
+        color: #FFFFFF;
+    }
+    .st-key-theme_header [data-testid="stHorizontalBlock"],
+    .st-key-session_rows [data-testid="stHorizontalBlock"] {
+        flex-wrap: nowrap;
+        align-items: center;
+        gap: 0.5rem;
+    }
+    .st-key-theme_header [data-testid="stColumn"],
+    .st-key-session_rows [data-testid="stColumn"] {
+        min-width: 0 !important;
+    }
+    .st-key-theme_header [data-testid="stColumn"]:first-child,
+    .st-key-session_rows [data-testid="stColumn"]:first-child {
+        flex: 1 1 auto !important;
+    }
+    .st-key-theme_header [data-testid="stColumn"]:last-child,
+    .st-key-session_rows [data-testid="stColumn"]:last-child {
+        flex: 0 0 2rem !important;
+    }
+    .st-key-theme_header [data-testid="stColumn"]:last-child [data-testid="stButton"] button,
+    .st-key-session_rows [data-testid="stColumn"]:last-child [data-testid="stButton"] button {
+        width: 2rem !important;
+        min-width: 2rem !important;
+        height: 2rem !important;
+        min-height: 2rem !important;
+        padding: 0 !important;
     }
     .document-tags {
         display: flex;
@@ -131,10 +336,10 @@ st.markdown(
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
-        border: 1px solid rgba(100, 116, 139, 0.25);
+        border: 1px solid var(--papeer-border);
         border-radius: 999px;
         padding: 0.3rem 0.7rem;
-        background: rgba(99, 102, 241, 0.06);
+        background: var(--papeer-tag);
         font-size: 0.82rem;
     }
     .sidebar-documents {
@@ -148,7 +353,7 @@ st.markdown(
         overflow-wrap: anywhere;
         border-radius: 0.5rem;
         padding: 0.35rem 0.5rem;
-        background: rgba(99, 102, 241, 0.06);
+        background: var(--papeer-tag);
         font-size: 0.8rem;
     }
     @media (max-width: 700px) {
@@ -167,13 +372,33 @@ st.markdown(
         }
     }
     </style>
-    """,
-    unsafe_allow_html=True,
-)
+    """
+for key, value in theme_colors.items():
+    theme_css = theme_css.replace(f"__{key.upper()}__", value)
+st.markdown(theme_css, unsafe_allow_html=True)
 
 # ── Sidebar ────────────────────────────────────────────────────────────────────
 with st.sidebar:
-    st.markdown("### 📚 Papeer")
+    with st.container(key="theme_header"):
+        brand, theme_control = st.columns(
+            [1, 0.18],
+            gap="small",
+            vertical_alignment="center",
+            wrap=False,
+        )
+        brand.markdown("### 📚 Papeer")
+        if theme_control.button(
+            "☀️" if st.session_state.dark_mode else "🌙",
+            key="theme_toggle",
+            help=(
+                "Switch to light mode"
+                if st.session_state.dark_mode
+                else "Switch to dark mode"
+            ),
+            use_container_width=True,
+        ):
+            st.session_state.dark_mode = not st.session_state.dark_mode
+            st.rerun()
     if st.button("+ New Chat", use_container_width=True):
         try:
             new_sid = create_session(api)
@@ -190,12 +415,18 @@ with st.sidebar:
         key=lambda s: s["created_at"],
         reverse=True,
     )
-    with st.container(height=230, border=False):
+    with st.container(height=230, border=False, key="session_rows"):
         for session in sorted_sessions:
             sid = session["id"]
             is_active = sid == st.session_state.active_session_id
             btn_type = "primary" if is_active else "secondary"
-            if st.button(
+            session_button, delete_button = st.columns(
+                [1, 0.16],
+                gap="small",
+                vertical_alignment="center",
+                wrap=False,
+            )
+            if session_button.button(
                 _truncate_session_name(session["name"]),
                 key=f"sess_{sid}",
                 use_container_width=True,
@@ -205,6 +436,14 @@ with st.sidebar:
                 if not is_active:
                     switch_session(api, sid)
                     st.rerun()
+            if delete_button.button(
+                "🗑",
+                key=f"delete_session_{sid}",
+                help="Delete this chat",
+                use_container_width=True,
+            ):
+                st.session_state["pending_delete_session_id"] = sid
+                st.rerun()
 
     st.divider()
     with st.expander("📄 Upload files", expanded=False):
@@ -330,6 +569,10 @@ with st.sidebar:
         st.caption("No documents in this chat yet.")
     elif doc_titles_error:
         st.caption(f"Could not load documents: {doc_titles_error}")
+
+pending_delete_session_id = st.session_state.get("pending_delete_session_id")
+if pending_delete_session_id:
+    _confirm_session_delete(api, pending_delete_session_id)
 
 # ── Page header ────────────────────────────────────────────────────────────────
 st.title("Papeer")

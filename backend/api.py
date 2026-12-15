@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
@@ -140,6 +140,29 @@ class SessionStore:
                 (name, session_id),
             )
 
+    def delete(self, session_id: str) -> bool:
+        with _connection(self.path) as connection:
+            cursor = connection.execute(
+                "DELETE FROM sessions WHERE id = ?",
+                (session_id,),
+            )
+            return cursor.rowcount == 1
+
+    def restore(self, session: dict[str, Any]) -> None:
+        with _connection(self.path) as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO sessions (id, name, created_at, is_named)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    session["id"],
+                    session["name"],
+                    session["created_at"],
+                    int(bool(session["is_named"])),
+                ),
+            )
+
 
 session_store = SessionStore(SESSIONS_DB_PATH)
 
@@ -201,6 +224,37 @@ def _require_session(session_id: str) -> dict[str, Any]:
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found.")
     return session
+
+
+def _snapshot_thread_checkpoints(checkpointer: Any, thread_id: str) -> dict[str, list[tuple]]:
+    snapshot: dict[str, list[tuple]] = {}
+    with checkpointer.cursor(transaction=False) as cursor:
+        for table in ("checkpoints", "writes"):
+            cursor.execute(f"SELECT * FROM {table} WHERE thread_id = ?", (thread_id,))
+            snapshot[table] = [tuple(row) for row in cursor.fetchall()]
+    return snapshot
+
+
+def _restore_thread_checkpoints(
+    checkpointer: Any, snapshot: dict[str, list[tuple]]
+) -> None:
+    with checkpointer.cursor() as cursor:
+        cursor.execute("SAVEPOINT restore_thread")
+        try:
+            for table, rows in snapshot.items():
+                if not rows:
+                    continue
+                placeholders = ", ".join("?" for _ in rows[0])
+                cursor.executemany(
+                    f"INSERT OR REPLACE INTO {table} VALUES ({placeholders})",
+                    rows,
+                )
+        except Exception:
+            cursor.execute("ROLLBACK TO SAVEPOINT restore_thread")
+            cursor.execute("RELEASE SAVEPOINT restore_thread")
+            raise
+        else:
+            cursor.execute("RELEASE SAVEPOINT restore_thread")
 
 
 def _content_text(content: object) -> str:
@@ -348,6 +402,80 @@ def list_sessions() -> list[dict[str, Any]]:
 @app.post("/api/sessions", status_code=201)
 def create_session() -> dict[str, Any]:
     return session_store.create()
+
+
+@app.delete("/api/sessions/{session_id}", status_code=204)
+def delete_session(session_id: str) -> Response:
+    session = _require_session(session_id)
+    try:
+        from backend.vector_store import (
+            delete_namespace,
+            restore_namespace,
+            snapshot_namespace,
+        )
+
+        graph = get_graph()
+        checkpointer = graph.checkpointer
+        checkpoint_snapshot = _snapshot_thread_checkpoints(checkpointer, session_id)
+        vector_snapshot = snapshot_namespace(session_id)
+    except Exception as exc:
+        logger.exception("Could not prepare deletion for session %s", session_id)
+        raise HTTPException(
+            status_code=503,
+            detail="Could not prepare session deletion; no session data was changed.",
+        ) from exc
+
+    step = "chat history"
+    checkpoints_touched = False
+    session_touched = False
+    namespace_touched = False
+    try:
+        checkpoints_touched = True
+        checkpointer.delete_thread(session_id)
+
+        step = "session record"
+        session_touched = True
+        if not session_store.delete(session_id):
+            raise RuntimeError("The session record no longer exists.")
+
+        step = "Pinecone documents"
+        namespace_touched = True
+        delete_namespace(session_id)
+    except Exception as exc:
+        rollback_errors: list[str] = []
+        if namespace_touched:
+            try:
+                restore_namespace(session_id, vector_snapshot)
+            except Exception:
+                logger.exception("Could not restore vectors for session %s", session_id)
+                rollback_errors.append("Pinecone documents could not be restored.")
+        if checkpoints_touched:
+            try:
+                _restore_thread_checkpoints(checkpointer, checkpoint_snapshot)
+            except Exception:
+                logger.exception("Could not restore checkpoints for session %s", session_id)
+                rollback_errors.append("Chat history could not be restored.")
+        if session_touched and not rollback_errors:
+            try:
+                session_store.restore(session)
+            except Exception:
+                logger.exception("Could not restore session record %s", session_id)
+                rollback_errors.append("The session record could not be restored.")
+
+        logger.exception("Could not delete session %s during %s", session_id, step)
+        if rollback_errors:
+            detail = (
+                f"Could not delete the session while removing {step}. "
+                f"Rollback was incomplete: {' '.join(rollback_errors)}"
+            )
+        else:
+            detail = (
+                f"Could not delete the session while removing {step}; "
+                "all changes were rolled back."
+            )
+        raise HTTPException(status_code=503, detail=detail) from exc
+
+    return Response(status_code=204)
 
 
 @app.get("/api/sessions/{session_id}/history")

@@ -1,12 +1,13 @@
 import os
 import hashlib
+from typing import Any
 
 from dotenv import load_dotenv
 from langchain_classic.embeddings import CacheBackedEmbeddings
 from langchain_classic.storage import LocalFileStore
 from langchain_core.documents import Document
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from pinecone import Pinecone, ServerlessSpec
+from pinecone import NotFoundError, Pinecone, ServerlessSpec
 
 load_dotenv()
 
@@ -221,11 +222,61 @@ def list_papers(session_id: str) -> list[str]:
 
 def delete_papers(session_id: str) -> None:
     namespace = get_namespace_name(session_id)
-    pinecone_index.delete(delete_all=True, namespace=namespace)
+    try:
+        pinecone_index.delete(delete_all=True, namespace=namespace)
+    except NotFoundError as exc:
+        if (
+            not isinstance(exc.body, dict)
+            or exc.body.get("message") != "Namespace not found"
+        ):
+            raise
 
 
 def delete_namespace(session_id: str) -> None:
     delete_papers(session_id)
+
+
+def snapshot_namespace(session_id: str) -> list[dict[str, Any]]:
+    namespace = get_namespace_name(session_id)
+    vector_ids = [
+        vector.id
+        for page in pinecone_index.list(namespace=namespace)
+        for vector in page.vectors
+    ]
+    snapshot: list[dict[str, Any]] = []
+    for offset in range(0, len(vector_ids), 100):
+        ids = vector_ids[offset:offset + 100]
+        response = pinecone_index.fetch(ids=ids, namespace=namespace)
+        vectors = response.vectors
+        missing_ids = set(ids) - set(vectors)
+        if missing_ids:
+            raise RuntimeError(
+                f"Could not back up {len(missing_ids)} vector(s) in namespace "
+                f"{namespace!r}."
+            )
+        for vector_id in ids:
+            vector = vectors[vector_id]
+            if vector.values is None:
+                raise RuntimeError(
+                    f"Could not back up vector values in namespace {namespace!r}."
+                )
+            snapshot.append(
+                {
+                    "id": vector_id,
+                    "values": list(vector.values),
+                    "metadata": dict(vector.metadata or {}),
+                }
+            )
+    return snapshot
+
+
+def restore_namespace(session_id: str, vectors: list[dict[str, Any]]) -> None:
+    namespace = get_namespace_name(session_id)
+    for offset in range(0, len(vectors), 100):
+        pinecone_index.upsert(
+            vectors=vectors[offset:offset + 100],
+            namespace=namespace,
+        )
 
 
 def search(query: str, session_id: str, k: int = 4) -> list[Document]:

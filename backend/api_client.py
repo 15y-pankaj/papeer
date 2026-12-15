@@ -59,6 +59,9 @@ class PapeerAPIClient:
     def post(self, path: str, **kwargs: Any) -> Any:
         return self._request("POST", path, **kwargs)
 
+    def delete(self, path: str) -> Any:
+        return self._request("DELETE", path)
+
     def stream(self, path: str, payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
         try:
             with self._client.stream(
@@ -120,6 +123,9 @@ class PapeerAPIClient:
 
     def create_session(self) -> dict[str, Any]:
         return self.post("/api/sessions")
+
+    def delete_session(self, session_id: str) -> None:
+        self.delete(f"/api/sessions/{session_id}")
 
     def get_history(self, session_id: str) -> list[dict[str, Any]]:
         result = self.get(f"/api/sessions/{session_id}/history")
