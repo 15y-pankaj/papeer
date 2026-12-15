@@ -55,11 +55,12 @@ def _timed_call(
 
 
 def _timed_node(
-    stage: str, message: str, node: Callable[..., Any]
+    stage: str, message: str | None, node: Callable[..., Any]
 ) -> Callable[..., Any]:
     @wraps(node)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
-        _emit_progress(message)
+        if message is not None:
+            _emit_progress(message)
         started = time.perf_counter()
         try:
             return node(*args, **kwargs)
@@ -147,7 +148,7 @@ def retrieve_from_vectorstore(
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the uploaded research paper vector store for relevant passages."""
-    _emit_progress("Searching your papers...")
+    _emit_progress("Retrieval in progress...")
     docs = _timed_call(
         "pinecone_search", vs_search, query=query, session_id=session_id, k=k
     )
@@ -169,7 +170,7 @@ def web_search(
 ) -> list:
     """Search the web for current or supplementary information using Tavily."""
     client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
-    _emit_progress("Searching the web...")
+    _emit_progress("Web searching...")
     results = _timed_call(
         "tavily_search", client.search, optimized_query, max_results=max_results
     )
@@ -505,15 +506,15 @@ def build_graph(db_path: str = "checkpoints.db"):
     graph = StateGraph(RAGState)
     graph.add_node(
         "router",
-        _timed_node("router", "Routing your question...", router_node),
+        _timed_node("router", "Routing question...", router_node),
     )
     graph.add_node(
         "agent_node",
-        _timed_node("agent_node", "Choosing a source...", agent_node),
+        _timed_node("agent_node", None, agent_node),
     )
     graph.add_node(
         "retrieval",
-        _timed_node("retrieval", "Retrieving context...", retrieval_node),
+        _timed_node("retrieval", None, retrieval_node),
     )
     graph.add_node(
         "relevancy_check",
@@ -527,7 +528,7 @@ def build_graph(db_path: str = "checkpoints.db"):
         "query_rewrite",
         _timed_node(
             "query_rewrite",
-            "Trying a revised search...",
+            "Rewriting query...",
             query_rewrite_node,
         ),
     )
@@ -535,13 +536,13 @@ def build_graph(db_path: str = "checkpoints.db"):
         "verify_claim",
         _timed_node(
             "verify_claim",
-            "Checking recent research...",
+            "Verdict checking...",
             verify_claim_node,
         ),
     )
     graph.add_node(
         "generate_answer",
-        _timed_node("generate_answer", "Writing your answer...", generate_answer_node),
+        _timed_node("generate_answer", "Writing answer...", generate_answer_node),
     )
 
     graph.set_entry_point("router")

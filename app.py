@@ -1,3 +1,4 @@
+import html
 import mimetypes
 
 import streamlit as st
@@ -7,9 +8,20 @@ from backend.api_client import APIClientError, PapeerAPIClient
 
 load_dotenv()
 
-st.set_page_config(page_title="Papeer", page_icon="📚", layout="centered")
+st.set_page_config(page_title="Papeer", page_icon="📚", layout="wide")
 
 _PROGRESS_MARKERS = {"complete": "✓", "running": "⏳", "error": "✗"}
+_EXAMPLE_QUESTIONS = (
+    "What are the main findings of my papers?",
+    "How does retrieval-augmented generation work?",
+    "Has this research claim been superseded?",
+)
+
+
+def _truncate_session_name(name: str, limit: int = 30) -> str:
+    if len(name) <= limit:
+        return name
+    return f"{name[:limit - 1].rstrip()}…"
 
 
 @st.cache_resource
@@ -89,8 +101,79 @@ if (
 
 active_sid = st.session_state.active_session_id
 
+doc_titles_error = None
+try:
+    doc_titles = api.list_documents(active_sid)
+except APIClientError as exc:
+    doc_titles = None
+    doc_titles_error = exc.user_message
+
+st.markdown(
+    """
+    <style>
+    [data-testid="stMainBlockContainer"] {
+        max-width: 1080px;
+        padding: 2.25rem 2rem 6rem;
+    }
+    [data-testid="stChatMessage"] {
+        border-radius: 1rem;
+        padding: 0.85rem 1rem;
+    }
+    .document-tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        margin: 0.35rem 0 1.25rem;
+    }
+    .document-tag {
+        display: inline-block;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        border: 1px solid rgba(100, 116, 139, 0.25);
+        border-radius: 999px;
+        padding: 0.3rem 0.7rem;
+        background: rgba(99, 102, 241, 0.06);
+        font-size: 0.82rem;
+    }
+    .sidebar-documents {
+        display: flex;
+        flex-direction: column;
+        gap: 0.35rem;
+        max-height: 220px;
+        overflow-y: auto;
+    }
+    .sidebar-document {
+        overflow-wrap: anywhere;
+        border-radius: 0.5rem;
+        padding: 0.35rem 0.5rem;
+        background: rgba(99, 102, 241, 0.06);
+        font-size: 0.8rem;
+    }
+    @media (max-width: 700px) {
+        [data-testid="stMainBlockContainer"] {
+            padding: 1.25rem 0.8rem 5rem;
+        }
+        [data-testid="stChatMessage"] {
+            padding: 0.6rem 0.7rem;
+        }
+        .document-tags {
+            gap: 0.35rem;
+        }
+        .document-tag {
+            font-size: 0.75rem;
+            max-width: 100%;
+        }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 # ── Sidebar ────────────────────────────────────────────────────────────────────
 with st.sidebar:
+    st.markdown("### 📚 Papeer")
     if st.button("+ New Chat", use_container_width=True):
         try:
             new_sid = create_session(api)
@@ -100,170 +183,192 @@ with st.sidebar:
         st.session_state.active_session_id = new_sid
         active_sid = new_sid
         st.rerun()
-    st.divider()
-    st.markdown("## 💬 Sessions")
+    st.markdown("#### 💬 Chats")
 
     sorted_sessions = sorted(
         st.session_state.sessions_meta.values(),
         key=lambda s: s["created_at"],
         reverse=True,
     )
-    for session in sorted_sessions:
-        sid = session["id"]
-        is_active = sid == st.session_state.active_session_id
-        btn_type = "primary" if is_active else "secondary"
-        if st.button(
-            session["name"],
-            key=f"sess_{sid}",
-            use_container_width=True,
-            type=btn_type,
-        ):
-            if not is_active:
-                switch_session(api, sid)
-                st.rerun()
+    with st.container(height=230, border=False):
+        for session in sorted_sessions:
+            sid = session["id"]
+            is_active = sid == st.session_state.active_session_id
+            btn_type = "primary" if is_active else "secondary"
+            if st.button(
+                _truncate_session_name(session["name"]),
+                key=f"sess_{sid}",
+                use_container_width=True,
+                type=btn_type,
+                help=session["name"],
+            ):
+                if not is_active:
+                    switch_session(api, sid)
+                    st.rerun()
 
     st.divider()
-    st.markdown("## 📄 Documents")  
-
-    # ── Section 1: File upload ─────────────────────────────────────────────────
-    st.markdown("**Upload Files**")
-    uploaded_files = st.file_uploader(
-        "PDF, TXT, or Markdown",
-        type=["pdf", "txt", "md", "markdown"],
-        accept_multiple_files=True,
-        key=f"uploader_{active_sid}",
-        label_visibility="collapsed",
-    )
-    if st.button("Add Files", use_container_width=True, key="btn_add_files"):
-        if uploaded_files:
-            if len(uploaded_files) > 5:
-                st.error("Upload no more than five files at a time.")
-                st.stop()
-            processed_key = f"processed_files_{active_sid}"
-            if processed_key not in st.session_state:
-                st.session_state[processed_key] = set()
-            with st.spinner("Processing files…"):
-                files_to_upload = [
-                    f for f in uploaded_files
-                    if f.name not in st.session_state[processed_key]
-                ]
-                for f in uploaded_files:
-                    if f.name in st.session_state[processed_key]:
-                        st.info(f"Already loaded: {f.name}")
-                if not files_to_upload:
-                    st.info("All selected files have already been loaded.")
-                else:
-                    try:
-                        results = api.upload_documents(
-                            active_sid,
-                            [
-                                (
-                                    f.name,
-                                    f.getvalue(),
-                                    f.type or mimetypes.guess_type(f.name)[0] or "application/octet-stream",
-                                )
-                                for f in files_to_upload
-                            ],
-                        )
-                        for result in results:
-                            if result["ok"]:
-                                st.session_state[processed_key].add(result["filename"])
-                                st.success(f"Added: {result['filename']}")
-                            else:
+    with st.expander("📄 Upload files", expanded=False):
+        uploaded_files = st.file_uploader(
+            "PDF, TXT, or Markdown",
+            type=["pdf", "txt", "md", "markdown"],
+            accept_multiple_files=True,
+            key=f"uploader_{active_sid}",
+        )
+        if st.button("Add files", use_container_width=True, key="btn_add_files"):
+            if uploaded_files:
+                if len(uploaded_files) > 5:
+                    st.error("Upload no more than five files at a time.")
+                    st.stop()
+                processed_key = f"processed_files_{active_sid}"
+                if processed_key not in st.session_state:
+                    st.session_state[processed_key] = set()
+                with st.spinner("Processing files…"):
+                    files_to_upload = [
+                        file
+                        for file in uploaded_files
+                        if file.name not in st.session_state[processed_key]
+                    ]
+                    for file in uploaded_files:
+                        if file.name in st.session_state[processed_key]:
+                            st.info(f"Already loaded: {file.name}")
+                    if not files_to_upload:
+                        st.info("All selected files have already been loaded.")
+                    else:
+                        try:
+                            results = api.upload_documents(
+                                active_sid,
+                                [
+                                    (
+                                        file.name,
+                                        file.getvalue(),
+                                        file.type
+                                        or mimetypes.guess_type(file.name)[0]
+                                        or "application/octet-stream",
+                                    )
+                                    for file in files_to_upload
+                                ],
+                            )
+                            for result in results:
+                                if result["ok"]:
+                                    st.session_state[processed_key].add(
+                                        result["filename"]
+                                    )
+                                    st.success(f"Added: {result['filename']}")
+                                else:
                                     st.error(
                                         f"Failed: {result['filename']} — "
                                         f"{_provider_error_message(result.get('error_code'), result['error'])}"
                                     )
+                        except APIClientError as exc:
+                            st.error(f"File upload failed: {exc.user_message}")
+                st.rerun()
+            else:
+                st.warning("No files selected.")
+
+    with st.expander("🔗 Web URLs", expanded=False):
+        url_input = st.text_area(
+            "URLs (one per line)",
+            key=f"url_area_{active_sid}",
+            height=80,
+            placeholder="https://example.com/paper",
+        )
+        if st.button("Load URLs", use_container_width=True, key="btn_load_urls"):
+            urls = [url.strip() for url in url_input.splitlines() if url.strip()]
+            if urls:
+                if len(urls) > 5:
+                    st.error("Load no more than five URLs at a time.")
+                    st.stop()
+                with st.spinner("Loading web pages…"):
+                    try:
+                        results = api.load_urls(active_sid, urls)
+                        for result in results:
+                            if result["ok"]:
+                                st.success(f"Loaded: {result['url'][:60]}")
+                            else:
+                                st.error(
+                                    f"Failed: {result['url'][:60]} — "
+                                    f"{_provider_error_message(result.get('error_code'), result['error'])}"
+                                )
                     except APIClientError as exc:
-                        st.error(f"File upload failed: {exc.user_message}")
-            st.rerun()
+                        st.error(f"URL loading failed: {exc.user_message}")
+                st.rerun()
+            else:
+                st.warning("Enter at least one URL.")
 
-        else:
-            st.warning("No files selected.")
+    with st.expander("📚 ArXiv", expanded=False):
+        arxiv_title = st.text_input(
+            "Paper title or ArXiv ID",
+            key=f"arxiv_input_{active_sid}",
+            placeholder="1706.03762 or Attention Is All You Need",
+        )
+        if st.button(
+            "Load ArXiv paper", use_container_width=True, key="btn_load_arxiv"
+        ):
+            if arxiv_title.strip():
+                with st.spinner("Loading from ArXiv…"):
+                    try:
+                        result = api.load_arxiv(active_sid, arxiv_title.strip())
+                        st.success(f"Loaded: {result['title']}")
+                    except APIClientError as exc:
+                        st.error(f"ArXiv loading failed: {exc.user_message}")
+                st.rerun()
+            else:
+                st.warning("Enter a paper title or ArXiv ID.")
 
-    # ── Section 2: Web URL loader ──────────────────────────────────────────────
-    st.markdown("**Web Pages**")
-    url_input = st.text_area(
-        "URLs (one per line)",
-        key=f"url_area_{active_sid}",
-        height=80,
-        label_visibility="collapsed",
-        placeholder="https://example.com/paper",
-    )
-    if st.button("Load URLs", use_container_width=True, key="btn_load_urls"):
-        urls = [u.strip() for u in url_input.splitlines() if u.strip()]
-        if urls:
-            if len(urls) > 5:
-                st.error("Load no more than five URLs at a time.")
-                st.stop()
-            with st.spinner("Loading web pages…"):
-                try:
-                    results = api.load_urls(active_sid, urls)
-                    for result in results:
-                        if result["ok"]:
-                            st.success(f"Loaded: {result['url'][:60]}")
-                        else:
-                            st.error(
-                                f"Failed: {result['url'][:60]} — "
-                                f"{_provider_error_message(result.get('error_code'), result['error'])}"
-                            )
-                except APIClientError as exc:
-                    st.error(f"URL loading failed: {exc.user_message}")
-            st.rerun()
-        else:
-            st.warning("Enter at least one URL.")
-
-    # ── Section 3: ArXiv loader ────────────────────────────────────────────────
-    st.markdown("**ArXiv Papers**")
-    arxiv_title = st.text_input(
-        "Paper title or ArXiv ID",
-        key=f"arxiv_input_{active_sid}",
-        label_visibility="collapsed",
-        placeholder="1706.03762  or  Attention Is All You Need",
-    )
-    if st.button("Load ArXiv Paper", use_container_width=True, key="btn_load_arxiv"):
-        if arxiv_title.strip():
-            with st.spinner("Loading from ArXiv…"):
-                try:
-                    result = api.load_arxiv(active_sid, arxiv_title.strip())
-                    st.success(f"Loaded: {result['title']}")
-                except APIClientError as exc:
-                    st.error(f"ArXiv loading failed: {exc.user_message}")
-            st.rerun()
-        else:
-            st.warning("Enter a paper title or ArXiv ID.")
-
-    # ── Loaded Documents list ──────────────────────────────────────────────────
     st.divider()
-    st.markdown("### Loaded Documents")
-    try:
-        doc_titles = api.list_documents(active_sid)
-    except APIClientError as exc:
-        doc_titles = None
-        st.caption(f"Could not load document list: {exc.user_message}")
+    st.markdown("#### 📄 Loaded documents")
     if doc_titles:
-        for title in doc_titles:
-            st.markdown(f"- {title}")
+        sidebar_tags = "".join(
+            f'<div class="sidebar-document">📄 {html.escape(title)}</div>'
+            for title in doc_titles
+        )
+        st.markdown(
+            f'<div class="sidebar-documents">{sidebar_tags}</div>',
+            unsafe_allow_html=True,
+        )
     elif doc_titles == []:
-        st.caption("No documents loaded yet.")
-
-
-    
-   
+        st.caption("No documents in this chat yet.")
+    elif doc_titles_error:
+        st.caption(f"Could not load documents: {doc_titles_error}")
 
 # ── Page header ────────────────────────────────────────────────────────────────
-st.title("📚 Papeer — Research Paper Assistant")
-st.markdown(
-    "🔍 **Ask questions** from your uploaded papers &nbsp;·&nbsp; "
-    "✅ **Verify claims** against recent literature &nbsp;·&nbsp; "
-    "🌐 **Search the web** for the latest findings\n\n"
-    "> Upload papers in the sidebar and start chatting below."
-)
+st.title("Papeer")
+st.caption("Explore your papers, search the web, and verify research claims.")
+
+if doc_titles:
+    tags = "".join(
+        f'<span class="document-tag" title="{html.escape(title, quote=True)}">'
+        f'{html.escape(title)}</span>'
+        for title in doc_titles
+    )
+    st.markdown("**In this chat**")
+    st.markdown(
+        f'<div class="document-tags">{tags}</div>',
+        unsafe_allow_html=True,
+    )
+elif doc_titles == []:
+    st.caption("No documents in this chat yet. Add papers from the sidebar.")
+
 st.divider()
 
 # ── Chat display ───────────────────────────────────────────────────────────────
 
-for msg in st.session_state.chats.get(active_sid, []):
+chat_history = st.session_state.chats.get(active_sid, [])
+if not chat_history:
+    with st.container(border=True):
+        st.markdown("### Start a conversation")
+        st.caption("Ask a question, or try one of these:")
+        example_columns = st.columns(3)
+        for index, question in enumerate(_EXAMPLE_QUESTIONS):
+            if example_columns[index].button(
+                question,
+                key=f"example_question_{index}",
+                use_container_width=True,
+            ):
+                st.session_state["suggested_prompt"] = question
+                st.rerun()
+
+for msg in chat_history:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if msg["role"] == "user" and msg.get("progress"):
@@ -276,11 +381,15 @@ for msg in st.session_state.chats.get(active_sid, []):
                         marker, label = "•", step
                     st.markdown(f"- {marker} {label}")
         if msg["role"] == "assistant":
-            with st.expander(f"📊 Graph state · turn {msg['turn']}", expanded=False):
+            with st.expander(f"Debug · turn {msg['turn']}", expanded=False):
                 st.json(msg["graph_state"])
 
 # ── Chat input ─────────────────────────────────────────────────────────────────
-if prompt := st.chat_input("Ask about your papers, verify a claim, or search the web…"):
+prompt = st.session_state.pop("suggested_prompt", None)
+if prompt is None:
+    prompt = st.chat_input("Ask about your papers, verify a claim, or search the web…")
+
+if prompt:
     is_btw = prompt.strip().lower().startswith("/btw")
 
     if is_btw:
@@ -325,7 +434,7 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
         user_message = {"role": "user", "content": prompt, "progress": []}
         with st.chat_message("user"):
             st.markdown(prompt)
-            activity = st.status("Preparing your session...", expanded=True)
+            activity = st.status("Routing question...", expanded=True)
             progress_display = activity.empty()
         st.session_state.chats[active_sid].append(user_message)
 
@@ -337,7 +446,9 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
             try:
                 for event in api.chat_stream(active_sid, prompt):
                     if event["event"] == "status":
-                        message = event["data"].get("message", "Working...")
+                        message = event["data"].get("message")
+                        if not message or message == "Preparing your session...":
+                            continue
                         progress = user_message["progress"]
                         if progress:
                             progress[-1]["state"] = "complete"
@@ -374,7 +485,7 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                         for step in user_message["progress"]
                     )
                 )
-                activity.update(label="Answer ready", state="complete", expanded=True)
+                activity.update(label="Answer ready", state="complete", expanded=False)
             except APIClientError as exc:
                 if user_message["progress"]:
                     user_message["progress"][-1]["state"] = "error"
@@ -388,7 +499,7 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                 st.error(f"Chat request failed: {exc.user_message}")
 
             if completed:
-                with st.expander(f"📊 Graph state · turn {current_turn}", expanded=False):
+                with st.expander(f"Debug · turn {current_turn}", expanded=False):
                     st.json(state_snapshot)
                 st.session_state.chats[active_sid].append(
                     {
