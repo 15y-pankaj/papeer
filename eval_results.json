@@ -35,5 +35,24 @@
         "reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!"
       }
     ]
+  },
+  {
+    "input": "Which LLM backends does Moltbot support, and how can users switch providers seamlessly? as per the report in knowledge base",
+    "actual_output": "Based on the provided context, Moltbot is a model-agnostic platform that supports the following LLM backends:\n\n* **Anthropic Claude** (Sonnet, Opus)\n* **OpenAI GPT-4** and **GPT-4 Turbo**\n* **Google Gemini**\n* **Local models via Ollama**\n* **Local models via LM Studio**\n* **AWS Bedrock integration**\n\n**How users switch providers seamlessly:**\nUsers can switch between these different providers without needing to reconfigure the entire setup, offering flexibility for cost optimization and capability matching. Additionally, users can utilize tools like **Bifrost** to configure a single custom provider that routes requests to multiple supported providers through the same configuration.",
+    "success": false,
+    "metrics": [
+      {
+        "name": "Contextual Precision",
+        "score": 0.3380928573671511,
+        "passed": false,
+        "reason": "The score is 0.34 because the first node in retrieval contexts is relevant and some relevant nodes appear early, such as the node at rank 5 stating 'It directly lists all supported backends: ... and states Users can switch between providers without reconfiguring the entire setup.' However, the score is not higher because several irrelevant nodes are ranked before other relevant nodes. For example, the node at rank 2 in retrieval contexts states 'It discusses messaging platforms (WhatsApp, Telegram, Discord, etc.) and long-term memory, but contains no information about LLM backends or switching providers.', the node at rank 3 states 'It covers VPS deployment, local instances, and multi-instance coordination, but does not mention LLM backends or provider switching.', and the node at rank 4 states 'It is a list of references and citations with no substantive content about Moltbot's LLM backends.'"
+      },
+      {
+        "name": "Contextual Recall",
+        "score": 1.0,
+        "passed": true,
+        "reason": "The score is 1.00 because every sentence in the expected output is fully supported by node(s) in retrieval context, especially node 1, which confirms the model-agnostic platform, lists all backends (Anthropic Claude, OpenAI GPT-4/Turbo, Google Gemini, Ollama, LM Studio, AWS Bedrock), and states the provider-switching flexibility, with no unsupported claims."
+      }
+    ]
   }
 ]

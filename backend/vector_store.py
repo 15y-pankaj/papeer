@@ -5,6 +5,7 @@ from typing import Any
 from dotenv import load_dotenv
 from langchain_classic.embeddings import CacheBackedEmbeddings
 from langchain_classic.storage import LocalFileStore
+from langchain_cohere import CohereRerank
 from langchain_core.documents import Document
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from pinecone import NotFoundError, Pinecone, ServerlessSpec
@@ -300,4 +301,11 @@ def search(query: str, session_id: str, k: int = 4) -> list[Document]:
         text = str(metadata.pop("text", ""))
         if text:
             documents.append(Document(page_content=text, metadata=metadata))
-    return documents
+    if not documents:
+        return documents
+    if not os.getenv("COHERE_API_KEY"):
+        raise RuntimeError(
+            "COHERE_API_KEY must be configured to rerank retrieved documents."
+        )
+    reranker = CohereRerank(model="rerank-english-v3.0", top_n=k)
+    return list(reranker.compress_documents(documents, query))

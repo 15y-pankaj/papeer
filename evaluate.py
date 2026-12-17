@@ -13,7 +13,6 @@ sys.stderr.reconfigure(encoding="utf-8")
 from dotenv import load_dotenv
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage
-from langchain_core.rate_limiters import InMemoryRateLimiter
 from pydantic import BaseModel
 
 from deepeval import evaluate
@@ -25,7 +24,7 @@ from deepeval.metrics import (
     ContextualRelevancyMetric,
     FaithfulnessMetric,
 )
-from deepeval.models import DeepEvalBaseLLM
+from deepeval.models import DeepEvalBaseLLM, LiteLLMModel
 from deepeval.synthesizer import Synthesizer
 from deepeval.synthesizer.config import ContextConstructionConfig
 from deepeval.test_case import LLMTestCase
@@ -43,7 +42,6 @@ EVAL_SESSION_ID     = f"evaluation_session_{uuid4()}"
 MAX_CONTEXTS        = 5
 GOLDENS_PER_CONTEXT = 2
 METRIC_THRESHOLD    = 0.6
-REQUEST_INTERVAL_SECONDS = 10
 
 
 class LangChainEvaluationModel(DeepEvalBaseLLM):
@@ -72,9 +70,14 @@ class LangChainEvaluationModel(DeepEvalBaseLLM):
         return f"{self.name} (LangChain)"
 
 
-evaluation_model = LangChainEvaluationModel(
-    rag_llm,
-    model_name="gemini-3.5-flash-lite",
+# evaluation_model = LangChainEvaluationModel(
+#     rag_llm,
+#     model_name="gemini-3.5-flash-lite",
+# )
+evaluation_model = LiteLLMModel(
+    model="openrouter/nvidia/nemotron-3.5-super-vl:free",
+    api_key=os.getenv("OPENROUTER_API_KEY"),
+    temperature=0,
 )
 
 
@@ -140,36 +143,18 @@ def main() -> None:
     evaluation_started = time.perf_counter()
     rag_llm.timeout = 60
     rag_llm.max_retries = 2
-    rag_llm.rate_limiter = InMemoryRateLimiter(
-        requests_per_second=1 / REQUEST_INTERVAL_SECONDS,
-        check_every_n_seconds=0.1,
-        max_bucket_size=1,
-    )
 
     pairs = load_goldens() if GOLDENS_FILE.exists() else generate_goldens()
-    if not pairs:
-        raise ValueError(f"No valid evaluation questions found in {GOLDENS_FILE}.")
+    if len(pairs) < 3:
+        raise ValueError(f"At least three evaluation questions are required in {GOLDENS_FILE}.")
     saved_results = (
         json.loads(RESULTS_FILE.read_text(encoding="utf-8"))
         if RESULTS_FILE.exists()
         else []
     )
-    completed_inputs = {result["input"] for result in saved_results}
-    remaining_pairs = [
-        pair
-        for pair in pairs
-        if f"{pair['input']} as per the report in knowledge base" not in completed_inputs
-    ]
-    if not remaining_pairs:
-        print(f"All {len(pairs)} questions already have results in {RESULTS_FILE}.")
-        return
-    pair = remaining_pairs[0]
+    pair = pairs[2]
     query = f"{pair['input']} as per the report in knowledge base"
-    question_number = next(
-        index
-        for index, candidate in enumerate(pairs, start=1)
-        if candidate["input"] == pair["input"]
-    )
+    question_number = 3
 
     docs = load_document(PDF_PATH)
     add_paper(docs, EVAL_SESSION_ID)
@@ -185,8 +170,7 @@ def main() -> None:
     ]
 
     print(
-        f"Evaluating question {question_number}/{len(pairs)} sequentially "
-        f"(one Gemini request every {REQUEST_INTERVAL_SECONDS} seconds).",
+        f"Evaluating only question {question_number}/{len(pairs)} without an added rate-limit delay.",
         flush=True,
     )
     rag_started = time.perf_counter()
@@ -229,6 +213,10 @@ def main() -> None:
             ],
         })
 
+    evaluated_inputs = {result["input"] for result in new_summaries}
+    saved_results = [
+        result for result in saved_results if result["input"] not in evaluated_inputs
+    ]
     saved_results.extend(new_summaries)
     RESULTS_FILE.write_text(
         json.dumps(saved_results, indent=2, ensure_ascii=False),
