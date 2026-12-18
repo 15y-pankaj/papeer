@@ -69,3 +69,6 @@ deploying it for multiple users, add authentication and per-user session/documen
 authorization, rate limits, request-size limits at the reverse proxy, and SSRF
 protections for URL ingestion. SQLite-backed sessions and checkpoints are suitable
 for a single-node deployment, not horizontal scaling.
+
+
+<!-- uv run --no-sync python evaluate.py -->

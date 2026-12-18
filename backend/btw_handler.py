@@ -10,7 +10,7 @@ from backend.models import BtwRouteDecision
 
 load_dotenv()
 
-llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
+llm = ChatGoogleGenerativeAI(model="gemini-3.8-flash")
 
 
 def _text_from_content(content: object) -> str:

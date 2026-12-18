@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import sqlite3
@@ -29,7 +30,7 @@ from backend.vector_store import search as vs_search
 load_dotenv()
 
 logger = logging.getLogger(__name__)
-llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
+llm = ChatGoogleGenerativeAI(model="gemini-3.8-flash")
 
 
 def _emit_progress(message: str) -> None:
@@ -81,6 +82,7 @@ class RAGState(MessagesState):
     query: str
     route: str | None
     retrieved_docs: list[Document]
+    seen_doc_ids: list[str]
     retrieval_attempts: int
     claim_verdict: str | None
     claim_source: str | None
@@ -122,19 +124,40 @@ router_chain = ROUTER_PROMPT | llm.with_structured_output(RouterDecision)
 def router_node(state: RAGState) -> dict:
     query = state["messages"][-1].content
     decision: RouterDecision = router_chain.invoke({"query": query})
-    return {"route": decision.route}
+    return {"route": decision.route, "seen_doc_ids": []}
 
 
 # ── Tool schemas ──────────────────────────────────────────────────────────────
 
 class RetrieverInput(BaseModel):
     query: str = Field(description="Semantic query to search research paper chunks")
-    k: int = Field(default=4, ge=1, le=10, description="Number of chunks to retrieve")
+    k: int = Field(default=4, ge=1, le=5, description="Number of chunks to retrieve")
 
 
 class WebSearchInput(BaseModel):
     optimized_query: str = Field(description="Query rewritten and optimized for web search")
-    max_results: int = Field(default=3, ge=1, le=10, description="Number of web results to return")
+    max_results: int = Field(default=3, ge=1, le=5, description="Number of web results to return")
+
+
+def _merge_unique_docs(
+    current_docs: list[Document] | None, new_docs: list[Document]
+) -> list[Document]:
+    # merged = []
+    # for doc in (current_docs or []) + new_docs:
+    #     if doc not in merged:
+    #         merged.append(doc)
+    merged = []
+    seen = set()
+    for doc in (current_docs or []) + new_docs:
+        doc_id = _doc_id(doc)
+        if doc_id not in seen:
+            merged.append(doc)
+            seen.add(doc_id)
+    return merged
+
+
+def _doc_id(doc: Document) -> str:
+    return hashlib.sha256(doc.page_content.encode("utf-8")).hexdigest()
 
 
 # ── Tools ─────────────────────────────────────────────────────────────────────
@@ -157,7 +180,8 @@ def retrieve_from_vectorstore(
     summary = f"Retrieved {len(docs)} chunk(s) from the vector store."
     return [
         ToolMessage(content=summary, tool_call_id=tool_call_id),
-        Command(update={"retrieved_docs": (current_docs or []) + docs}),
+        # Command(update={"retrieved_docs": (current_docs or []) + docs}),
+        Command(update={"retrieved_docs": _merge_unique_docs(current_docs, docs)}),
     ]
 
 
@@ -186,7 +210,8 @@ def web_search(
     summary = f"Found {len(web_docs)} web result(s) for: {optimized_query}"
     return [
         ToolMessage(content=summary, tool_call_id=tool_call_id),
-        Command(update={"retrieved_docs": (current_docs or []) + web_docs}),
+        # Command(update={"retrieved_docs": (current_docs or []) + web_docs}),
+        Command(update={"retrieved_docs": _merge_unique_docs(current_docs, web_docs)}),
     ]
 
 
@@ -202,15 +227,15 @@ RETRIEVE_SYSTEM = (
     "1. retrieve_from_vectorstore — searches the uploaded paper collection.\n"
     "   You decide:\n"
     "   - query: the semantic search query (phrase it to best match relevant paper chunks)\n"
-    "   - k: how many chunks to retrieve (1–10; use more for broad questions, fewer for specific ones)\n\n"
+    "   - k: how many chunks to retrieve (1–5; use more for broad questions, fewer for specific ones)\n\n"
     "2. web_search — searches the live web via Tavily.\n"
     "   You decide:\n"
     "   - optimized_query: rewrite the user's question as a concise, keyword-rich web search query\n"
-    "   - max_results: how many results to fetch (1–10)\n\n"
+    "   - max_results: how many results to fetch (1–5)\n\n"
     "Choose the right source based on the question:\n"
     "- Questions about the uploaded papers → use retrieve_from_vectorstore\n"
     "- Questions about current events, recent developments, or supplementary information → use web_search\n"
-    #"- You may call both tools if the question benefits from multiple sources.\n\n"
+    "- You may call both tools if the question benefits from multiple sources.\n\n"
      "- Call only one tool per turn.\n\n"
     "Do NOT produce a final answer. Only call tools to collect context."
 )
@@ -309,6 +334,10 @@ def _stream_answer(prompt: str) -> str:
 def query_rewrite_node(state: RAGState) -> dict:
     original_query = state["query"]
     rewrite_count = state.get("rewrite_count", 0)
+    seen_doc_ids = set(state.get("seen_doc_ids") or [])
+    seen_doc_ids.update(
+        _doc_id(doc) for doc in state.get("retrieved_docs") or []
+    )
     response = _timed_call(
         "query_rewrite_model",
         llm.invoke,
@@ -324,6 +353,7 @@ def query_rewrite_node(state: RAGState) -> dict:
         "messages": [HumanMessage(content=rewritten)],
         "query": rewritten,
         "retrieved_docs": [],
+        "seen_doc_ids": sorted(seen_doc_ids),
         "retrieval_attempts": 0,
         "rewrite_count": rewrite_count + 1,
         "is_relevant": None,
@@ -496,7 +526,19 @@ def after_relevancy_routing(state: RAGState) -> str:
 
 
 def retrieval_node(state: RAGState, config: RunnableConfig) -> dict[str, Any]:
-    return base_tool_node.invoke(state, config)
+    # return base_tool_node.invoke(state, config)
+    updates = base_tool_node.invoke(state, config)
+    seen_doc_ids = set(state.get("seen_doc_ids") or [])
+    if seen_doc_ids:
+        for update in updates if isinstance(updates, list) else [updates]:
+            doc_updates = update.update if isinstance(update, Command) else update
+            if isinstance(doc_updates, dict) and "retrieved_docs" in doc_updates:
+                doc_updates["retrieved_docs"] = [
+                    doc
+                    for doc in doc_updates["retrieved_docs"]
+                    if _doc_id(doc) not in seen_doc_ids
+                ]
+    return updates
 
 
 def build_graph(db_path: str = "checkpoints.db"):

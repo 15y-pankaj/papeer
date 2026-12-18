@@ -336,7 +336,7 @@ def _name_session(session_id: str, query: str) -> None:
     try:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        title = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite").invoke(
+        title = ChatGoogleGenerativeAI(model="gemini-3.8-flash").invoke(
             [
                 {
                     "role": "system",
